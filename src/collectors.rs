@@ -58,6 +58,7 @@ pub struct Collector {
     last_network: HashMap<String, Instant>,
     client: Option<Client>,
     api_events: HashMap<String, Vec<UsageEvent>>,
+    vibe_updates: HashMap<String, DateTime<Utc>>,
 }
 
 impl Collector {
@@ -83,6 +84,7 @@ impl Collector {
                 .build()
                 .ok(),
             api_events,
+            vibe_updates: HashMap::new(),
         }
     }
     pub fn refresh(&mut self, config: &Config, force: bool) -> Snapshot {
@@ -90,6 +92,7 @@ impl Collector {
         let mut keep = HashSet::new();
         let mut fetched_groups = HashSet::new();
         let mut all_events: HashMap<(String, String), UsageEvent> = HashMap::new();
+        let mut vibe_sessions = HashSet::new();
         for provider in config.providers.iter().filter(|p| p.enabled) {
             let mut local = ProviderSnapshot {
                 id: provider.id.clone(),
@@ -103,6 +106,12 @@ impl Collector {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .collect();
+            // Vibe exports are JSON files read below, not JSONL journals.
+            let vibe_paths = if provider.kind == ProviderKind::MistralVibe {
+                std::mem::take(&mut paths)
+            } else {
+                vec![]
+            };
             if provider.kind == ProviderKind::Codex {
                 for path in paths.clone() {
                     if path.file_name().is_some_and(|s| s == "sessions") {
@@ -208,6 +217,7 @@ impl Collector {
                         }
                         ProviderKind::AnthropicApi => self.fetch_anthropic(provider),
                         ProviderKind::OllamaCloud => self.fetch_ollama_cloud(provider),
+                        ProviderKind::NanoGpt => self.fetch_nanogpt(provider),
                         ProviderKind::Qoder => crate::qoder::fetch(provider),
                         ProviderKind::Antigravity => self
                             .client
@@ -255,6 +265,9 @@ impl Collector {
                 local.live = false;
                 local.source = "Dernier relevé des journaux".into();
             }
+            if provider.kind == ProviderKind::MistralVibe {
+                local = self.read_vibe(provider, &vibe_paths, &mut snapshot.warnings, &mut vibe_sessions);
+            }
             if let Some(events) = self.api_events.get(&provider.id) {
                 for e in events {
                     merge_event(&mut all_events, e.clone());
@@ -294,6 +307,11 @@ impl Collector {
                 }
             }
         }
+        // An imported export.json is one run of a session already counted above.
+        all_events.retain(|(provider, _), e| {
+            crate::vibe::export_session(e)
+                .is_none_or(|session| !vibe_sessions.contains(&(provider.clone(), session.to_string())))
+        });
         snapshot.events = all_events.into_values().collect();
         snapshot.events.sort_unstable_by_key(|e| e.timestamp);
         snapshot.refreshed_at = Some(Utc::now());
@@ -422,6 +440,7 @@ impl Collector {
                         source: "Anthropic Analytics · agrégat UTC journalier".into(),
                         tokens_reported: !cost,
                         request_count: if cost { 0 } else { n(u, "requests") },
+                        requests_reported: true,
                     });
                 }
                 if !data["has_more"].as_bool().unwrap_or(false) {
@@ -502,6 +521,96 @@ impl Collector {
                 .unwrap_or_else(|| "Ollama n’a pas communiqué de solde ou de limite.".into()));
         }
         Ok(report)
+    }
+    fn fetch_nanogpt(&mut self, p: &ProviderConfig) -> Result<ProviderSnapshot, String> {
+        let key = crate::keys::read(p)?;
+        // Without dates NanoGPT returns the last 30 UTC days, by day and model.
+        let usage = read_response(self.get(crate::nanogpt::USAGE_URL)?.bearer_auth(&key));
+        let quotas = read_response(self.get(crate::nanogpt::SUBSCRIPTION_URL)?.bearer_auth(&key));
+        let now = Utc::now();
+        let mut report = match &quotas {
+            Ok(value) => crate::nanogpt::subscription(value, p, now),
+            Err(_) => ProviderSnapshot {
+                id: p.id.clone(),
+                observed_at: Some(now),
+                source: "NanoGPT API · lecture seule".into(),
+                live: true,
+                ..Default::default()
+            },
+        };
+        match (&usage, &quotas) {
+            (Err(a), Err(_)) => return Err(a.clone()),
+            (Ok(value), _) => {
+                let events = crate::nanogpt::usage_events(value, p);
+                let from = crate::nanogpt::usage_from(value)
+                    .unwrap_or_else(|| now - Duration::days(30));
+                let existing = self.api_events.entry(p.id.clone()).or_default();
+                // Older days stay in the cache; the returned period replaces its own days.
+                existing.retain(|event| event.timestamp < from);
+                existing.extend(events);
+                report.usage_note = crate::nanogpt::usage_note(value);
+                if let Err(e) = &quotas {
+                    report.status = format!("Consommation de la clé synchronisée. Quotas d’abonnement : {e}");
+                } else if report.status.is_empty() {
+                    report.status = "Consommation de la clé et quotas d’abonnement synchronisés".into();
+                }
+            }
+            (Err(e), Ok(_)) => {
+                report.status = format!("Quotas synchronisés. Consommation de la clé : {e}");
+                report.usage_note = Some("Dernier historique de la clé conservé.".into());
+            }
+        }
+        Ok(report)
+    }
+    fn read_vibe(
+        &mut self,
+        p: &ProviderConfig,
+        paths: &[PathBuf],
+        warnings: &mut Vec<String>,
+        seen: &mut HashSet<(String, String)>,
+    ) -> ProviderSnapshot {
+        // Empty = the folder Vibe itself uses.
+        let roots: Vec<PathBuf> = if paths.is_empty() {
+            crate::vibe::default_sessions_root().into_iter().collect()
+        } else {
+            paths.to_vec()
+        };
+        let mut sessions = vec![];
+        for root in &roots {
+            if root.is_dir() {
+                sessions.extend(crate::vibe::read_sessions(root));
+            } else if !paths.is_empty() {
+                warnings.push(format!("{} : dossier de sessions introuvable : {}", p.name, root.display()));
+            }
+        }
+        let existing = self.api_events.entry(p.id.clone()).or_default();
+        for session in &sessions {
+            crate::vibe::apply_session(existing, session, p);
+            // Messages are only reread when Vibe updated the session.
+            let key = format!("{}:{}", p.id, session.id);
+            if self.vibe_updates.get(&key) != Some(&session.updated) {
+                let requests = crate::vibe::read_requests(session);
+                crate::vibe::apply_requests(existing, session, &requests, p);
+                self.vibe_updates.insert(key, session.updated);
+            }
+            seen.insert((p.id.clone(), session.id.clone()));
+        }
+        let latest = sessions.iter().map(|s| s.updated).max();
+        ProviderSnapshot {
+            id: p.id.clone(),
+            observed_at: latest,
+            source: "Sessions Mistral Vibe · lecture seule".into(),
+            status: if !sessions.is_empty() {
+                format!("{} session(s) lue(s) dans {}", sessions.len(), roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", "))
+            } else {
+                format!(
+                    "Aucune session Vibe trouvée dans {}.",
+                    roots.first().map(|r| r.display().to_string()).unwrap_or_else(|| "~/.vibe/logs/session".into())
+                )
+            },
+            usage_note: Some("Compteurs de session de Vibe · quota mensuel non lu".into()),
+            ..Default::default()
+        }
     }
 }
 
@@ -615,6 +724,7 @@ pub fn ollama_events(value: &Value, p: &ProviderConfig) -> Vec<UsageEvent> {
                 tokens_reported: group["input_tokens"].is_number()
                     && group["output_tokens"].is_number(),
                 request_count: n(group, "request_count"),
+                requests_reported: true,
             });
         }
     }
@@ -936,6 +1046,7 @@ fn parse_codex(value: &Value, state: &mut FileState, p: &ProviderConfig) {
                 source: "Journal Codex".into(),
                 tokens_reported: true,
                 request_count: 1,
+                requests_reported: true,
             };
             state.events.insert(event.id.clone(), event);
         }
@@ -982,6 +1093,7 @@ fn parse_claude(value: &Value, state: &mut FileState, p: &ProviderConfig) {
         source: "Journal Claude Code".into(),
         tokens_reported: true,
         request_count: 1,
+        requests_reported: true,
     };
     match state.events.get_mut(&event.id) {
         Some(old) => merge_counts(old, &event),
@@ -1000,6 +1112,7 @@ fn merge_counts(old: &mut UsageEvent, new: &UsageEvent) {
     old.credits = old.credits.or(new.credits);
     old.tokens_reported |= new.tokens_reported;
     old.request_count = old.request_count.max(new.request_count);
+    old.requests_reported |= new.requests_reported;
 }
 fn merge_event(events: &mut HashMap<(String, String), UsageEvent>, event: UsageEvent) {
     let key = (event.provider.clone(), event.id.clone());

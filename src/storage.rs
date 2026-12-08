@@ -1,4 +1,4 @@
-use crate::model::{Config, UsageEvent};
+use crate::model::{CURRENT_SCHEMA, Config, ProviderConfig, ProviderKind, UsageEvent};
 use std::{
     collections::HashSet,
     fs::{self, OpenOptions},
@@ -44,23 +44,26 @@ impl Store {
             Ok(mut config) => {
                 config.refresh_seconds = config.refresh_seconds.clamp(15, 3600);
                 config.alert_percent = config.alert_percent.clamp(1.0, 100.0);
-                if config.schema_version < 3 {
-                    if config.schema_version < 2
-                        && !config.providers.iter().any(|p| p.kind == crate::model::ProviderKind::Antigravity)
-                        && let Some(provider) = Config::default().providers.into_iter().find(|p| p.kind == crate::model::ProviderKind::Antigravity)
+                if config.schema_version < CURRENT_SCHEMA {
+                    let previous = config.schema_version;
+                    // A copy per migrated version, never replaced by later saves.
+                    let kept = self.root.join(format!("config.v{previous}.backup.json"));
+                    if !kept.exists()
+                        && let Err(error) = fs::copy(&path, &kept)
                     {
-                        let index = config.providers.iter().position(|p| p.kind == crate::model::ProviderKind::OllamaCloud).unwrap_or(config.providers.len());
-                        config.providers.insert(index, provider);
+                        return (config, Some(format!("Mise à jour reportée : sauvegarde de la configuration impossible ({error}). Le fichier d’origine est conservé.")));
                     }
-                    if !config.providers.iter().any(|p| p.kind == crate::model::ProviderKind::Qoder)
-                        && let Some(mut provider) = Config::default().providers.into_iter().find(|p| p.kind == crate::model::ProviderKind::Qoder)
-                    {
-                        if config.providers.iter().any(|p| p.id == provider.id) {
-                            provider.id = uuid::Uuid::new_v4().to_string();
-                        }
-                        config.providers.push(provider);
+                    if previous < 2 {
+                        add_missing(&mut config, ProviderKind::Antigravity, Some(ProviderKind::OllamaCloud));
                     }
-                    config.schema_version = 3;
+                    if previous < 3 {
+                        add_missing(&mut config, ProviderKind::Qoder, None);
+                    }
+                    if previous < 4 {
+                        add_missing(&mut config, ProviderKind::NanoGpt, None);
+                        add_missing(&mut config, ProviderKind::MistralVibe, None);
+                    }
+                    config.schema_version = CURRENT_SCHEMA;
                     if let Err(error) = self.save_config(&config) {
                         return (config, Some(format!("Mise à jour des fournisseurs en mémoire. Échec de l’enregistrement : {error}")));
                     }
@@ -187,6 +190,45 @@ impl Store {
         }
         Ok(count)
     }
+    /// Records the run described by a Mistral Vibe `export.json`. The file is
+    /// only read; importing it again adds nothing.
+    pub fn import_vibe_export(&self, path: &Path, provider: &ProviderConfig) -> Result<usize, String> {
+        let mut event = crate::vibe::read_export(path, provider)?.event;
+        event.provider = provider.id.clone();
+        if !event.valid() {
+            return Err("Export Mistral Vibe invalide.".into());
+        }
+        if let Ok(file) = fs::File::open(self.events_path()) {
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                if let Ok(e) = serde_json::from_str::<UsageEvent>(&line)
+                    && e.provider == event.provider
+                    && e.id == event.id
+                {
+                    return Ok(0);
+                }
+            }
+        }
+        self.append_event(&event, false)?;
+        Ok(1)
+    }
+}
+
+/// Adds a default provider once, before `before` when present, keeping
+/// existing identifiers unique.
+fn add_missing(config: &mut Config, kind: ProviderKind, before: Option<ProviderKind>) {
+    if config.providers.iter().any(|p| p.kind == kind) {
+        return;
+    }
+    let Some(mut provider) = Config::default().providers.into_iter().find(|p| p.kind == kind) else {
+        return;
+    };
+    if config.providers.iter().any(|p| p.id == provider.id) {
+        provider.id = uuid::Uuid::new_v4().to_string();
+    }
+    let index = before
+        .and_then(|b| config.providers.iter().position(|p| p.kind == b))
+        .unwrap_or(config.providers.len());
+    config.providers.insert(index, provider);
 }
 
 pub fn export_csv(path: &Path, events: &[&UsageEvent]) -> Result<(), String> {
@@ -207,6 +249,7 @@ pub fn export_csv(path: &Path, events: &[&UsageEvent]) -> Result<(), String> {
             "source",
             "tokens_reported",
             "request_count",
+            "requests_reported",
         ])
         .map_err(|e| e.to_string())?;
     for e in events {
@@ -225,6 +268,7 @@ pub fn export_csv(path: &Path, events: &[&UsageEvent]) -> Result<(), String> {
                 spreadsheet_safe(&e.source),
                 e.tokens_reported.to_string(),
                 e.request_count.to_string(),
+                e.requests_reported.to_string(),
             ])
             .map_err(|e| e.to_string())?;
     }
@@ -252,7 +296,11 @@ mod tests {
         fs::write(store.config_path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
         let (mut config, warning) = store.load_config();
         assert!(warning.is_none());
-        assert_eq!(config.schema_version, 3);
+        assert_eq!(config.schema_version, CURRENT_SCHEMA);
+        assert!(root.join("config.v1.backup.json").exists());
+        for kind in [ProviderKind::NanoGpt, ProviderKind::MistralVibe] {
+            assert_eq!(config.providers.iter().filter(|p| p.kind == kind).count(), 1);
+        }
         assert_eq!(config.providers[0].id, "custom-id");
         assert_eq!(config.providers[0].log_path, "D:/mes-donnees");
         assert_eq!(config.providers[0].limits[0].amount, 12345.0);
@@ -306,6 +354,53 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn version_3_migration_adds_nanogpt_and_vibe_with_kept_backup() {
+        let root = std::env::temp_dir().join(format!("tokenscope-v4-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(Some(root.clone()));
+        fs::create_dir_all(&root).unwrap();
+        let mut config = Config { schema_version: 3, refresh_seconds: 120, ..Config::default() };
+        config.providers.retain(|p| !matches!(p.kind, ProviderKind::NanoGpt | ProviderKind::MistralVibe));
+        config.providers[0].enabled = false;
+        config.providers[0].id = "nanogpt".into(); // Identifier already taken by the user.
+        fs::write(store.config_path(), serde_json::to_vec(&config).unwrap()).unwrap();
+        let original = fs::read(store.config_path()).unwrap();
+        let (loaded, warning) = store.load_config();
+        assert!(warning.is_none());
+        assert_eq!(loaded.schema_version, CURRENT_SCHEMA);
+        assert_eq!(loaded.refresh_seconds, 120);
+        assert!(!loaded.providers[0].enabled);
+        assert_eq!(fs::read(root.join("config.v3.backup.json")).unwrap(), original);
+        let nano: Vec<_> = loaded.providers.iter().filter(|p| p.kind == ProviderKind::NanoGpt).collect();
+        assert_eq!(nano.len(), 1);
+        assert_ne!(nano[0].id, "nanogpt");
+        assert_eq!(nano[0].key_env, "NANOGPT_API_KEY");
+        assert_eq!(loaded.providers.iter().filter(|p| p.kind == ProviderKind::MistralVibe).count(), 1);
+        // Removing them afterwards is respected; later saves keep the versioned backup.
+        let mut edited = loaded.clone();
+        edited.providers.retain(|p| !matches!(p.kind, ProviderKind::NanoGpt | ProviderKind::MistralVibe));
+        store.save_config(&edited).unwrap();
+        assert!(store.load_config().0.providers.iter().all(|p| p.kind != ProviderKind::NanoGpt));
+        assert_eq!(fs::read(root.join("config.v3.backup.json")).unwrap(), original);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn vibe_export_import_is_read_only_and_idempotent() {
+        let root = std::env::temp_dir().join(format!("tokenscope-vibe-import-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(Some(root.clone()));
+        fs::create_dir_all(&root).unwrap();
+        let export = root.join("export.json");
+        let text = r#"{"schema_version":1,"session_id":"s","usage":null,"cost_usd":0.01,"steps":null,"started_at":"2026-12-08T10:00:00Z","ended_at":"2026-12-08T10:00:03Z","outcome":"finished"}"#;
+        fs::write(&export, text).unwrap();
+        let p = ProviderConfig { id: "vibe".into(), kind: ProviderKind::MistralVibe, ..Default::default() };
+        assert_eq!(store.import_vibe_export(&export, &p).unwrap(), 1);
+        assert_eq!(store.import_vibe_export(&export, &p).unwrap(), 0);
+        assert_eq!(fs::read_to_string(&export).unwrap(), text);
+        let saved: UsageEvent = serde_json::from_str(fs::read_to_string(store.events_path()).unwrap().lines().next().unwrap()).unwrap();
+        assert!(!saved.tokens_reported && !saved.requests_reported);
+        assert_eq!(saved.cost_usd, Some(0.01));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn import_is_idempotent_and_round_trips_csv() {
         let root = std::env::temp_dir().join(format!("tokenscope-{}", uuid::Uuid::new_v4()));
         let store = Store::new(Some(root.clone()));
@@ -324,6 +419,7 @@ mod tests {
             source: "test".into(),
             tokens_reported: true,
             request_count: 1,
+            requests_reported: true,
         };
         let path = root.join("export.csv");
         export_csv(&path, &[&event]).unwrap();

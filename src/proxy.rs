@@ -332,6 +332,7 @@ impl ResponseCapture {
             source: "Collecteur Ollama local".into(),
             tokens_reported: true,
             request_count: 1,
+            requests_reported: true,
         });
     }
 }

@@ -13,10 +13,12 @@ pub enum ProviderKind {
     #[default]
     Jsonl,
     AnthropicApi,
+    NanoGpt,
+    MistralVibe,
 }
 
 impl ProviderKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Codex,
         Self::Claude,
         Self::ClaudeCode,
@@ -26,6 +28,8 @@ impl ProviderKind {
         Self::Ollama,
         Self::Jsonl,
         Self::AnthropicApi,
+        Self::NanoGpt,
+        Self::MistralVibe,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -38,6 +42,16 @@ impl ProviderKind {
             Self::Ollama => "Ollama local (collecteur optionnel)",
             Self::Jsonl => "Fournisseur personnalisé (JSONL)",
             Self::AnthropicApi => "Anthropic API (organisation)",
+            Self::NanoGpt => "NanoGPT (clé API)",
+            Self::MistralVibe => "Mistral Vibe (exports de la CLI)",
+        }
+    }
+    /// Environment variable read first for providers authenticated by an API key.
+    pub fn default_key_env(self) -> &'static str {
+        match self {
+            Self::OllamaCloud => "OLLAMA_API_KEY",
+            Self::NanoGpt => "NANOGPT_API_KEY",
+            _ => "ANTHROPIC_ADMIN_KEY",
         }
     }
 }
@@ -89,6 +103,8 @@ pub struct Config {
 fn legacy_schema_version() -> u32 {
     1
 }
+/// Version 4 adds NanoGPT and Mistral Vibe to existing configurations.
+pub const CURRENT_SCHEMA: u32 = 4;
 
 impl Default for Config {
     fn default() -> Self {
@@ -108,11 +124,7 @@ impl Default for Config {
             color,
             log_path: log,
             auth_path: auth,
-            key_env: if kind == ProviderKind::OllamaCloud {
-                "OLLAMA_API_KEY".into()
-            } else {
-                "ANTHROPIC_ADMIN_KEY".into()
-            },
+            key_env: kind.default_key_env().into(),
             online: matches!(
                 kind,
                 ProviderKind::Codex
@@ -121,11 +133,12 @@ impl Default for Config {
                     | ProviderKind::Antigravity
                     | ProviderKind::Qoder
                     | ProviderKind::OllamaCloud
+                    | ProviderKind::NanoGpt
             ),
             ..Default::default()
         };
         Self {
-            schema_version: 3,
+            schema_version: CURRENT_SCHEMA,
             providers: vec![
                 base(
                     "codex",
@@ -175,6 +188,24 @@ impl Default for Config {
                     String::new(),
                     String::new(),
                 ),
+                base(
+                    "nanogpt",
+                    "NanoGPT",
+                    ProviderKind::NanoGpt,
+                    [236, 132, 196],
+                    String::new(),
+                    String::new(),
+                ),
+                base(
+                    "mistral-vibe",
+                    "Mistral Vibe",
+                    ProviderKind::MistralVibe,
+                    [255, 140, 66],
+                    crate::vibe::default_sessions_root()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    String::new(),
+                ),
             ],
             refresh_seconds: 60,
             alert_percent: 80.0,
@@ -212,6 +243,10 @@ pub struct UsageEvent {
     pub tokens_reported: bool,
     #[serde(default = "one_request")]
     pub request_count: u64,
+    /// False when the source did not report a request count: the zero above
+    /// then means "unknown", never "no request".
+    #[serde(default = "true_value")]
+    pub requests_reported: bool,
 }
 fn true_value() -> bool {
     true

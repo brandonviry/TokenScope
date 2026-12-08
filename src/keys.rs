@@ -1,6 +1,6 @@
 //! Secrets never enter Config or application logs. Environment variables take
 //! precedence, then the operating system's credential vault.
-use crate::model::ProviderConfig;
+use crate::model::{ProviderConfig, ProviderKind};
 
 pub fn environment(name: &str) -> Option<String> {
     if let Ok(value) = std::env::var(name)
@@ -43,13 +43,7 @@ pub fn stored(id: &str) -> Option<String> {
 pub fn read(provider: &ProviderConfig) -> Result<String, String> {
     environment(&provider.key_env)
         .or_else(|| stored(&provider.id))
-        .or_else(|| {
-            if provider.kind == crate::model::ProviderKind::OllamaCloud {
-                ollama_existing().map(|(key, _)| key)
-            } else {
-                None
-            }
-        })
+        .or_else(|| existing(provider.kind).map(|(key, _)| key))
         .ok_or_else(|| {
             format!(
                 "Clé non détectée ({}). Configurez ce compte dans Connexions.",
@@ -57,7 +51,15 @@ pub fn read(provider: &ProviderConfig) -> Result<String, String> {
             )
         })
 }
-pub fn ollama_existing() -> Option<(String, String)> {
+/// A key already saved by another client, read in memory and never copied.
+pub fn existing(kind: ProviderKind) -> Option<(String, String)> {
+    match kind {
+        ProviderKind::OllamaCloud => opencode(&["ollama-cloud", "ollama"]),
+        ProviderKind::NanoGpt => opencode(&["nano-gpt", "nanogpt"]),
+        _ => None,
+    }
+}
+fn opencode(names: &[&str]) -> Option<(String, String)> {
     let home = directories::UserDirs::new()?.home_dir().to_path_buf();
     for path in [
         home.join(".local/share/opencode/auth.json"),
@@ -70,8 +72,8 @@ pub fn ollama_existing() -> Option<(String, String)> {
         else {
             continue;
         };
-        for name in ["ollama-cloud", "ollama"] {
-            let entry = &value[name];
+        for name in names {
+            let entry = &value[*name];
             if entry["type"] == "api"
                 && let Some(key) = entry["key"].as_str().filter(|s| !s.trim().is_empty())
             {

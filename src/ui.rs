@@ -805,6 +805,8 @@ impl TokenScope {
                     ui.label(
                         RichText::new(r.plan.as_deref().unwrap_or(match p.kind {
                             ProviderKind::OllamaCloud => "Compte Cloud · clé API",
+                            ProviderKind::NanoGpt => "Clé API · abonnement",
+                            ProviderKind::MistralVibe => "Sessions de la CLI vibe",
                             ProviderKind::Ollama => "Modèles locaux",
                             ProviderKind::Antigravity => "Abonnement Google AI",
                             ProviderKind::Claude | ProviderKind::ClaudeCode => "Abonnement commun",
@@ -817,10 +819,14 @@ impl TokenScope {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let fresh =
                         r.live && r.observed_at.is_some_and(|t| (now - t).num_minutes() < 10);
+                    let exported = p.kind == ProviderKind::MistralVibe
+                        && r.observed_at.is_some();
                     pill(
                         ui,
                         if fresh {
                             "À JOUR"
+                        } else if exported {
+                            "SESSIONS LUES"
                         } else if !r.quotas.is_empty() {
                             "RELEVÉ DATÉ"
                         } else {
@@ -831,8 +837,20 @@ impl TokenScope {
                 });
             });
             ui.add_space(17.0);
+            if p.kind == ProviderKind::MistralVibe {
+                self.vibe_card(ui, p, r, color, now);
+                return;
+            }
             let quotas = &r.quotas;
-            let visible_quota_count = if p.kind == ProviderKind::Antigravity { 5 } else { 2 };
+            if p.kind == ProviderKind::NanoGpt && !quotas.is_empty() {
+                ui.label(RichText::new("QUOTAS D’ABONNEMENT").size(9.0).color(MUTED));
+                ui.add_space(4.0);
+            }
+            let visible_quota_count = match p.kind {
+                ProviderKind::Antigravity => 5,
+                ProviderKind::NanoGpt => 3,
+                _ => 2,
+            };
             for quota in quotas.iter().take(visible_quota_count) {
                 quota_row(
                     ui,
@@ -898,6 +916,8 @@ impl TokenScope {
                 ui.label(
                     RichText::new(match p.kind {
                         ProviderKind::Ollama => "Pas de quota fournisseur en local",
+                        ProviderKind::MistralVibe => "Quota mensuel non exporté",
+                        ProviderKind::NanoGpt if r.live => "Aucun quota d’abonnement communiqué",
                         _ => "Limite non disponible",
                     })
                     .size(14.0)
@@ -909,6 +929,8 @@ impl TokenScope {
                         "Définissez un budget pour suivre votre objectif."
                     } else if p.kind == ProviderKind::Jsonl {
                         "Importez vos relevés et ajoutez une limite."
+                    } else if p.kind == ProviderKind::MistralVibe {
+                        "Pourcentage visible dans Mistral : Code → CLI → View organization usage."
                     } else {
                         &r.status
                     })
@@ -916,7 +938,9 @@ impl TokenScope {
                     .color(MUTED),
                 );
                 ui.add_space(12.0);
-                if ui
+                let configured = p.kind == ProviderKind::MistralVibe && r.observed_at.is_some();
+                if !configured
+                    && ui
                     .small_button(if p.kind == ProviderKind::Ollama {
                         "Configurer la collecte"
                     } else {
@@ -948,8 +972,48 @@ impl TokenScope {
             let total = events.iter().map(|e| e.total()).sum::<u64>();
             let requests = events.iter().map(|e| e.request_count).sum::<u64>();
             let known = events.iter().any(|e| e.tokens_reported);
+            let costs: Vec<f64> = events.iter().filter_map(|e| e.cost_usd).collect();
+            if p.kind == ProviderKind::NanoGpt {
+                ui.label(RichText::new("CONSOMMATION DE LA CLÉ API").size(9.0).color(MUTED));
+                ui.add_space(3.0);
+            }
             ui.label(
-                RichText::new(if p.kind == ProviderKind::Antigravity && !known {
+                RichText::new(if p.kind == ProviderKind::MistralVibe {
+                    // Absent values are unknown: show a lower bound, never a zero.
+                    let bound = |all: bool, any: bool, value: String, unit: &str| {
+                        if all {
+                            format!("{value} {unit}")
+                        } else if any {
+                            format!("≥ {value} {unit}")
+                        } else {
+                            format!("{unit} non communiqués")
+                        }
+                    };
+                    let tokens = bound(
+                        events.iter().all(|e| e.tokens_reported),
+                        known,
+                        compact(total as f64),
+                        "tokens",
+                    );
+                    let calls = bound(
+                        events.iter().all(|e| e.requests_reported),
+                        events.iter().any(|e| e.requests_reported),
+                        requests.to_string(),
+                        "appels modèle",
+                    );
+                    format!(
+                        "{} session(s) · {tokens} · {calls} · {}",
+                        events
+                            .iter()
+                            .map(|e| match crate::vibe::export_session(e) {
+                                Some(session) => session,
+                                None => e.id.rsplit_once(':').map_or(e.id.as_str(), |(head, _)| head),
+                            })
+                            .collect::<HashSet<_>>()
+                            .len(),
+                        self.period.label().to_lowercase()
+                    )
+                } else if p.kind == ProviderKind::Antigravity && !known {
                     "Tokens non communiqués par Google".into()
                 } else if p.kind == ProviderKind::Qoder && !known {
                     "Tokens non communiqués par Qoder".into()
@@ -971,6 +1035,26 @@ impl TokenScope {
             .on_hover_text(format!(
                 "{total} tokens connus · {requests} requêtes enregistrées"
             ));
+            if matches!(p.kind, ProviderKind::NanoGpt | ProviderKind::MistralVibe)
+                && !events.is_empty()
+            {
+                ui.label(
+                    RichText::new(if costs.is_empty() {
+                        "Coût non communiqué".into()
+                    } else if p.kind == ProviderKind::MistralVibe {
+                        format!("Coût indicatif Vibe : {:.4} $ ({}/{} relevés)", costs.iter().sum::<f64>(), costs.len(), events.len())
+                    } else {
+                        format!("Coût de la clé : {:.2} $", costs.iter().sum::<f64>())
+                    })
+                    .size(10.0)
+                    .color(MUTED),
+                )
+                .on_hover_text(if p.kind == ProviderKind::MistralVibe {
+                    "Coût calculé par Vibe à partir des prix de sa configuration ; une valeur absente n’est pas comptée comme zéro."
+                } else {
+                    "Montant net communiqué par NanoGPT (remboursements déduits)."
+                });
+            }
             if let Some(balance) = &r.credit_balance {
                 ui.label(
                     RichText::new(if r.unlimited_credits {
@@ -1012,7 +1096,8 @@ impl TokenScope {
                 ui.label(
                     RichText::new(&r.status)
                         .size(10.0)
-                        .color(if r.observed_at.is_some() {
+                        // Vibe exports are local files: their status is information, not an alert.
+                        .color(if r.observed_at.is_some() && p.kind != ProviderKind::MistralVibe {
                             AMBER
                         } else {
                             MUTED
@@ -1027,6 +1112,130 @@ impl TokenScope {
                 );
             }
         });
+    }
+    /// Mistral Vibe: sessions, tokens and requests at a glance, plus the
+    /// requests of the last 7 local days. Values come from Vibe's own files.
+    fn vibe_card(
+        &self,
+        ui: &mut egui::Ui,
+        p: &ProviderConfig,
+        r: &ProviderSnapshot,
+        color: Color32,
+        now: DateTime<Utc>,
+    ) {
+        let mine: Vec<&UsageEvent> = self
+            .snapshot
+            .events
+            .iter()
+            .filter(|e| e.provider == p.id)
+            .collect();
+        let period: Vec<&&UsageEvent> = mine
+            .iter()
+            .filter(|e| self.period.contains(e.timestamp, now))
+            .collect();
+        let sessions = period
+            .iter()
+            .filter_map(|e| crate::vibe::event_session(e))
+            .collect::<HashSet<_>>()
+            .len();
+        let tokens: u64 = period.iter().filter(|e| e.tokens_reported).map(|e| e.total()).sum();
+        let cached: u64 = period.iter().filter(|e| e.tokens_reported).map(|e| e.cached_tokens).sum();
+        let requests: u64 = period
+            .iter()
+            .filter(|e| e.requests_reported)
+            .map(|e| e.request_count)
+            .sum();
+        let label = self.period.label().to_lowercase();
+        ui.columns(3, |cols| {
+            for (col, (title, value, caption, hover)) in cols.iter_mut().zip([
+                ("SESSIONS", sessions.to_string(), label.clone(), "Sessions Vibe actives sur la période, sous-agents compris.".to_string()),
+                ("TOKENS", compact(tokens as f64), format!("dont {} en cache", compact(cached as f64)), format!("{tokens} tokens comptés par Vibe, dont {cached} en cache.")),
+                ("REQUÊTES", requests.to_string(), "messages envoyés".to_string(), "Messages que vous avez envoyés à Vibe, à l’heure exacte. Les sous-agents ne sont pas comptés.".to_string()),
+            ]) {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(26, 31, 41))
+                    .corner_radius(9.0)
+                    .inner_margin(egui::Margin::symmetric(11, 9))
+                    .show(col, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(RichText::new(title).size(8.5).color(MUTED));
+                        ui.label(RichText::new(value).size(21.0).strong().color(color));
+                        ui.label(RichText::new(caption).size(9.0).color(MUTED));
+                    })
+                    .response
+                    .on_hover_text(hover);
+            }
+        });
+        ui.add_space(14.0);
+        // Requests per local day over the last 7 days.
+        let today = Local::now().date_naive();
+        let days: Vec<_> = (0..7).rev().map(|d| today - ChronoDuration::days(d)).collect();
+        let counts: Vec<u64> = days
+            .iter()
+            .map(|day| {
+                mine.iter()
+                    .filter(|e| e.requests_reported && e.timestamp.with_timezone(&Local).date_naive() == *day)
+                    .map(|e| e.request_count)
+                    .sum()
+            })
+            .collect();
+        ui.label(RichText::new("REQUÊTES · 7 DERNIERS JOURS").size(8.5).color(MUTED));
+        ui.add_space(6.0);
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), egui::Sense::hover());
+        let plot = egui::Rect::from_min_max(rect.min, rect.max - vec2(0.0, 15.0));
+        let maximum = counts.iter().copied().max().unwrap_or(0).max(1) as f32;
+        let step = plot.width() / days.len() as f32;
+        for (index, (day, count)) in days.iter().zip(&counts).enumerate() {
+            let x = plot.left() + step * (index as f32 + 0.5);
+            let width = (step * 0.56).clamp(6.0, 30.0);
+            let track = egui::Rect::from_min_max(egui::pos2(x - width / 2.0, plot.top()), egui::pos2(x + width / 2.0, plot.bottom()));
+            ui.painter().rect_filled(track, 4.0, Color32::from_rgb(34, 40, 52));
+            if *count > 0 {
+                let height = (*count as f32 / maximum * plot.height()).max(3.0);
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(track.left(), plot.bottom() - height), track.right_bottom()),
+                    4.0,
+                    color,
+                );
+            }
+            ui.painter().text(
+                egui::pos2(x, rect.bottom() - 6.0),
+                egui::Align2::CENTER_CENTER,
+                day.format("%d/%m").to_string(),
+                FontId::proportional(8.5),
+                if *day == today { TEXT } else { MUTED },
+            );
+            if response.hover_pos().is_some_and(|pos| pos.x >= x - step / 2.0 && pos.x < x + step / 2.0) {
+                response.clone().on_hover_text(format!("{} : {count} requête(s)", day.format("%d/%m/%Y")));
+            }
+        }
+        ui.add_space(12.0);
+        for budget in &p.limits {
+            let quota = budget.quota(&p.id, &self.snapshot.events, now);
+            quota_row(ui, &quota, color, now, self.config.alert_percent, true, Some(now));
+        }
+        ui.horizontal(|ui| {
+            pill(ui, "QUOTA MENSUEL · SUR MISTRAL", MUTED);
+        })
+        .response
+        .on_hover_text("Vibe n’enregistre pas ce pourcentage localement. Consultez Mistral → Code → CLI → View organization usage, ou le pied de page de vibe. Ce n’est pas le compteur de contexte.");
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        if let Some(time) = r.observed_at {
+            ui.label(
+                RichText::new(format!(
+                    "{} · dernière activité {}",
+                    r.source,
+                    time.with_timezone(&Local).format("%d/%m %H:%M")
+                ))
+                .size(9.5)
+                .color(MUTED),
+            )
+            .on_hover_text(&r.status);
+        } else {
+            ui.label(RichText::new(&r.status).size(10.0).color(MUTED));
+        }
     }
     fn activity_chart(&mut self, ui: &mut egui::Ui) {
         card().show(ui, |ui| {
@@ -1044,7 +1253,7 @@ impl TokenScope {
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    for (index, label) in [(2, "12 mois"), (1, "12 semaines"), (0, "7 jours")] {
+                    for (index, label) in [(2, "12 mois"), (1, "12 semaines"), (0, "7 jours"), (3, "24 h")] {
                         if ui
                             .selectable_label(
                                 self.chart_scale == index,
@@ -1065,7 +1274,11 @@ impl TokenScope {
             });
             ui.add_space(12.0);
             let date = Local::now().date_naive();
-            let count = if self.chart_scale == 0 { 7 } else { 12 };
+            let count = match self.chart_scale {
+                0 => 7,
+                3 => 24,
+                _ => 12,
+            };
             let dates: Vec<_> = (0..count)
                 .rev()
                 .map(|offset| match self.chart_scale {
@@ -1086,6 +1299,31 @@ impl TokenScope {
                     _ => date - ChronoDuration::days(offset as i64),
                 })
                 .collect();
+            // Start of each bar: local hours for 24 h, local midnights otherwise.
+            let hour = Local::now();
+            let current_hour = Local
+                .from_local_datetime(&hour.date_naive().and_hms_opt(chrono::Timelike::hour(&hour), 0, 0).unwrap())
+                .earliest()
+                .unwrap_or(hour)
+                .with_timezone(&Utc);
+            let starts: Vec<DateTime<Utc>> = if self.chart_scale == 3 {
+                (0..count)
+                    .rev()
+                    .map(|offset| current_hour - ChronoDuration::hours(offset as i64))
+                    .collect()
+            } else {
+                dates.iter().map(|d| local_midnight(*d)).collect()
+            };
+            let bar_label = |index: usize, detailed: bool| -> String {
+                if self.chart_scale == 3 {
+                    let t = starts[index].with_timezone(&Local);
+                    if detailed { t.format("%d/%m %H:00").to_string() } else { t.format("%H h").to_string() }
+                } else if detailed {
+                    dates[index].format("%d/%m/%Y").to_string()
+                } else {
+                    dates[index].format(if self.chart_scale == 2 { "%m/%y" } else { "%d/%m" }).to_string()
+                }
+            };
             let enabled: Vec<_> = self
                 .config
                 .providers
@@ -1098,8 +1336,7 @@ impl TokenScope {
                 if e.timestamp > now {
                     continue;
                 }
-                let d = e.timestamp.with_timezone(&Local).date_naive();
-                if let Some(bin) = dates.iter().rposition(|start| d >= *start)
+                if let Some(bin) = starts.iter().rposition(|start| e.timestamp >= *start)
                     && let Some(index) = enabled.iter().position(|p| p.id == e.provider)
                 {
                     values[bin][index] += match self.chart_metric {1=>e.request_count as f64,2=>e.cost_usd.unwrap_or(0.0),_=>if e.tokens_reported {e.total()as f64}else{0.0}};
@@ -1158,13 +1395,7 @@ impl TokenScope {
                 ui.painter().text(
                     egui::pos2(x, plot.bottom() + 15.0),
                     egui::Align2::CENTER_CENTER,
-                    dates[index]
-                        .format(if self.chart_scale == 2 {
-                            "%m/%y"
-                        } else {
-                            "%d/%m"
-                        })
-                        .to_string(),
+                    if self.chart_scale == 3 && index % 3 != 0 { String::new() } else { bar_label(index, false) },
                     FontId::proportional(9.0),
                     MUTED,
                 );
@@ -1178,7 +1409,7 @@ impl TokenScope {
                         Stroke::new(1.0_f32, MUTED.gamma_multiply(0.4)),
                     );
                     response.clone().on_hover_ui(|ui| {
-                        ui.label(dates[index].format("%d/%m/%Y").to_string());
+                        ui.label(bar_label(index, true));
                         for (p, v) in enabled.iter().zip(parts) {
                             ui.label(format!("{} : {v:.2} {}", p.name,match self.chart_metric {1=>"requêtes",2=>"USD",_=>"tokens connus"}));
                         }
@@ -1189,14 +1420,14 @@ impl TokenScope {
                 ui.painter().text(
                     plot.center(),
                     egui::Align2::CENTER_CENTER,
-                    if self.chart_metric==0 && self.snapshot.events.iter().any(|e|!e.tokens_reported&&enabled.iter().any(|p|p.id==e.provider)) {"Compteur de tokens non communiqué · voir Requêtes"}else{"Aucune consommation enregistrée sur cette période"},
+                    if self.chart_metric==0 && self.snapshot.events.iter().any(|e|!e.tokens_reported&&!e.id.starts_with("vibe-req:")&&enabled.iter().any(|p|p.id==e.provider)) {"Compteur de tokens non communiqué · voir Requêtes"}else{"Aucune consommation enregistrée sur cette période"},
                     FontId::proportional(12.0),
                     MUTED,
                 );
             }
             ui.add_space(9.0);
-            if self.chart_metric==0 && self.snapshot.events.iter().any(|e|!e.tokens_reported&&enabled.iter().any(|p|p.id==e.provider)) {
-                ui.label(RichText::new("Ollama Cloud ne communique pas tous les tokens : l’onglet Requêtes affiche son activité.").size(10.0).color(MUTED));
+            if self.chart_metric==0 && self.snapshot.events.iter().any(|e|!e.tokens_reported&&!e.id.starts_with("vibe-req:")&&enabled.iter().any(|p|p.id==e.provider)) {
+                ui.label(RichText::new("Certains fournisseurs ne communiquent pas tous les tokens : l’onglet Requêtes affiche leur activité.").size(10.0).color(MUTED));
             }
             ui.horizontal_wrapped(|ui| {
                 for p in &enabled {
@@ -1255,7 +1486,7 @@ impl TokenScope {
                         ui.label(RichText::new(if e.tokens_reported{compact(e.output_tokens as f64)}else{"—".into()}).size(11.0)).on_hover_text(e.output_tokens.to_string());
                         ui.label(RichText::new(if e.tokens_reported{compact(e.cached_tokens as f64)}else{"—".into()}).size(11.0).color(MUTED));
                         ui.label(RichText::new(if e.tokens_reported{compact(e.total() as f64)}else{"—".into()}).size(11.0).color(ACCENT)).on_hover_text(if e.tokens_reported{e.total().to_string()}else{"Tokens non communiqués par le fournisseur".into()});
-                        ui.label(RichText::new(e.request_count.to_string()).size(11.0));
+                        ui.label(RichText::new(if e.requests_reported{e.request_count.to_string()}else{"—".into()}).size(11.0));
                         ui.label(RichText::new(match (e.cost_usd,e.credits){(Some(c),_)=>format!("{c:.4} $"),(_,Some(c))=>format!("{c:.2} cr."),_=>"—".into()}).size(10.5));ui.end_row();
                     }
                 });
@@ -1307,16 +1538,16 @@ impl TokenScope {
                 egui::ComboBox::from_id_salt("provider-kind").selected_text(p.kind.label()).width(330.0).show_ui(ui,|ui|{for kind in ProviderKind::ALL {self.dirty|=ui.selectable_value(&mut p.kind,kind,kind.label()).changed();}});ui.end_row();
                 ui.label("Couleur");self.dirty|=ui.color_edit_button_srgb(&mut p.color).changed();ui.end_row();
             });
-            if p.kind!=previous_kind {p.key_env=if p.kind==ProviderKind::OllamaCloud{"OLLAMA_API_KEY".into()}else{"ANTHROPIC_ADMIN_KEY".into()};self.dirty=true;}
+            if p.kind!=previous_kind {p.key_env=p.kind.default_key_env().into();self.dirty=true;}
             ui.add_space(17.0);ui.separator();ui.add_space(14.0);
-            if matches!(p.kind,ProviderKind::Codex|ProviderKind::Claude|ProviderKind::ClaudeCode|ProviderKind::AnthropicApi|ProviderKind::OllamaCloud|ProviderKind::Antigravity|ProviderKind::Qoder) {
+            if matches!(p.kind,ProviderKind::Codex|ProviderKind::Claude|ProviderKind::ClaudeCode|ProviderKind::AnthropicApi|ProviderKind::OllamaCloud|ProviderKind::NanoGpt|ProviderKind::Antigravity|ProviderKind::Qoder) {
                 self.dirty|=ui.checkbox(&mut p.online,"Récupérer les limites et crédits du compte").changed();ui.add_space(8.0);
-                if matches!(p.kind,ProviderKind::AnthropicApi|ProviderKind::OllamaCloud) {
-                    ui.label(RichText::new(if p.kind==ProviderKind::OllamaCloud{"Variable d’environnement contenant la clé API Ollama"}else{"Variable d’environnement contenant la clé Admin / Analytics"}).size(11.0).color(MUTED));
+                if matches!(p.kind,ProviderKind::AnthropicApi|ProviderKind::OllamaCloud|ProviderKind::NanoGpt) {
+                    ui.label(RichText::new(match p.kind{ProviderKind::OllamaCloud=>"Variable d’environnement contenant la clé API Ollama",ProviderKind::NanoGpt=>"Variable d’environnement contenant la clé API NanoGPT",_=>"Variable d’environnement contenant la clé Admin / Analytics"}).size(11.0).color(MUTED));
                     self.dirty|=ui.add(egui::TextEdit::singleline(&mut p.key_env).desired_width(450.0)).changed();
                     let source=if crate::keys::environment(&p.key_env).is_some(){Some(format!("Clé détectée dans {}",p.key_env))}
                         else if crate::keys::stored(&p.id).is_some(){Some("Clé enregistrée dans le coffre Windows".into())}
-                        else if p.kind==ProviderKind::OllamaCloud{crate::keys::ollama_existing().map(|(_,source)|format!("Connexion détectée : {source}"))}else{None};
+                        else {crate::keys::existing(p.kind).map(|(_,source)|format!("Connexion détectée : {source}"))};
                     ui.label(RichText::new(source.unwrap_or_else(||"Clé non détectée : saisissez-la ci-dessous pour connecter ce compte.".into())).size(10.5).color(ACCENT));
                     ui.add_space(12.0);ui.label("Clé API alternative · coffre Windows");
                     ui.add(egui::TextEdit::singleline(&mut self.key_input).password(true).hint_text("Saisir une clé API").desired_width(450.0));
@@ -1324,7 +1555,8 @@ impl TokenScope {
                         if ui.add_enabled(!self.key_input.trim().is_empty(),egui::Button::new("Enregistrer et connecter")).clicked(){key_action=Some(crate::keys::save(&p.id,&self.key_input));self.key_input.clear();p.online=true;}
                         if ui.small_button("Oublier la clé stockée").clicked(){key_action=Some(crate::keys::forget(&p.id));}
                     });
-                    ui.label(RichText::new(if p.kind==ProviderKind::OllamaCloud{"Lecture de /api/balance et /api/usage. Détection automatique des clés OpenCode, sans recopier leur fichier."}else{"Historique distant de 90 jours, agrégé par jour UTC. Les clés sont conservées hors de la configuration."}).size(10.5).color(MUTED));
+                    ui.label(RichText::new(match p.kind{ProviderKind::OllamaCloud=>"Lecture de /api/balance et /api/usage. Détection automatique des clés OpenCode, sans recopier leur fichier.",ProviderKind::NanoGpt=>"Lecture de /api/v1/usage (30 derniers jours UTC, par jour et modèle, pour cette clé) et de /api/subscription/v1/usage (quotas d’abonnement). Aucun modèle n’est appelé. Détection automatique de la clé OpenCode, sans recopier son fichier.",_=>"Historique distant de 90 jours, agrégé par jour UTC. Les clés sont conservées hors de la configuration."}).size(10.5).color(MUTED));
+                    if p.kind==ProviderKind::NanoGpt {ui.label(RichText::new("Les quotas d’abonnement (tokens d’entrée par jour et par semaine, images par jour) sont affichés à part de la consommation de la clé.").size(10.5).color(MUTED));}
                 } else if p.kind == ProviderKind::Qoder {
                     ui.label(RichText::new("Installez Qoder CLI et connectez-vous avec qodercli login. TokenScope utilise la session locale en lecture seule. Les crédits sont disponibles, pas l’historique de tokens.").size(10.5).color(MUTED));
                 } else {
@@ -1343,13 +1575,20 @@ impl TokenScope {
                 }
                 ui.add_space(17.0);
             }
-            ui.label(RichText::new("Journaux JSONL · un fichier ou dossier par ligne").size(11.5));ui.add_space(5.0);
-            self.dirty|=ui.add(egui::TextEdit::multiline(&mut p.log_path).desired_width(f32::INFINITY).desired_rows(2).hint_text("C:\\chemin\\vers\\les\\journaux")).changed();
+            let vibe=p.kind==ProviderKind::MistralVibe;
+            ui.label(RichText::new(if vibe{"Dossier des sessions Vibe · vide = détection automatique (~/.vibe/logs/session)"}else{"Journaux JSONL · un fichier ou dossier par ligne"}).size(11.5));ui.add_space(5.0);
+            self.dirty|=ui.add(egui::TextEdit::multiline(&mut p.log_path).desired_width(f32::INFINITY).desired_rows(2).hint_text(if vibe{"Détection automatique"}else{"C:\\chemin\\vers\\les\\journaux"})).changed();
             ui.horizontal(|ui| {
                 if ui.button("Choisir un dossier").clicked()&& let Some(path)=rfd::FileDialog::new().pick_folder(){if !p.log_path.trim().is_empty(){p.log_path.push('\n');}p.log_path.push_str(&path.display().to_string());self.dirty=true;}
-                if ui.button("Choisir un fichier").clicked()&& let Some(path)=rfd::FileDialog::new().add_filter("JSONL",&["jsonl"]).pick_file(){if !p.log_path.trim().is_empty(){p.log_path.push('\n');}p.log_path.push_str(&path.display().to_string());self.dirty=true;}
-                if ui.button("Importer CSV / JSONL").clicked(){import=true;}
+                if !vibe && ui.button("Choisir un fichier").clicked()&& let Some(path)=rfd::FileDialog::new().add_filter("JSONL",&["jsonl"]).pick_file(){if !p.log_path.trim().is_empty(){p.log_path.push('\n');}p.log_path.push_str(&path.display().to_string());self.dirty=true;}
+                if ui.button(if vibe{"Importer un export.json"}else{"Importer CSV / JSONL"}).clicked(){import=true;}
             });ui.add_space(7.0);
+            if vibe {
+                ui.label(RichText::new("Lecture seule des sessions déjà enregistrées par Vibe : le compteur de tokens de chaque session (sous-agents compris), sans ouvrir les conversations. TokenScope ne lance jamais vibe.").size(10.5).color(MUTED));
+                ui.label(RichText::new("La hausse d’une session est datée du jour où elle est observée ; une session découverte pour la première fois est datée de sa dernière activité. Coût et appels ne sont connus que pour les anciennes sessions ; sinon ils restent inconnus.").size(10.5).color(MUTED));
+                ui.label(RichText::new("Facultatif : « Importer un export.json » ajoute une exécution vibe --output-dir, sans double comptage si sa session est déjà lue.").size(10.5).color(MUTED));
+                ui.label(RichText::new("Quota mensuel : non stocké localement par Vibe. Consultez Mistral → Code → CLI → View organization usage (ou le pied de page de vibe) ; ne le confondez pas avec le compteur de contexte.").size(10.5).color(AMBER));
+            }
             if p.kind==ProviderKind::Ollama {ui.label(RichText::new("Le collecteur intégré enregistre automatiquement les appels qui passent par lui. Activez-le dans Réglages.").size(11.0).color(ACCENT));}
             if p.kind==ProviderKind::Jsonl {ui.label(RichText::new("Format : id, provider, timestamp (RFC3339), model, input_tokens, output_tokens, cached_tokens, cost_usd, credits. Voir README et exemples.").size(10.5).color(MUTED));}
         });
@@ -1427,7 +1666,22 @@ impl TokenScope {
                 }
             });
         });
-        if import {
+        if import && self.config.providers[self.editor].kind == ProviderKind::MistralVibe {
+            let provider = self.config.providers[self.editor].clone();
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Export Mistral Vibe", &["json"])
+                .pick_file()
+            {
+                match self.store.import_vibe_export(&path, &provider) {
+                    Ok(0) => self.notify("Exécution déjà enregistrée.".into(), false),
+                    Ok(_) => {
+                        self.notify("Exécution Mistral Vibe importée.".into(), false);
+                        self.refresh();
+                    }
+                    Err(e) => self.notify(format!("Export Mistral Vibe : {e}"), true),
+                }
+            }
+        } else if import {
             let id = self.config.providers[self.editor].id.clone();
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("Historique", &["csv", "jsonl"])
@@ -1686,6 +1940,7 @@ impl TokenScope {
                             source: "Saisie manuelle".into(),
                             tokens_reported: true,
                             request_count: 1,
+                            requests_reported: true,
                         },
                         false,
                     )
@@ -1907,6 +2162,8 @@ fn provider_icon(ui: &mut egui::Ui, kind: ProviderKind, color: Color32) {
             ProviderKind::Antigravity => "G",
             ProviderKind::Qoder => "Q",
             ProviderKind::Ollama | ProviderKind::OllamaCloud => "L",
+            ProviderKind::NanoGpt => "N",
+            ProviderKind::MistralVibe => "M",
             _ => "+",
         },
         FontId::proportional(17.0),
@@ -1970,7 +2227,7 @@ fn quota_row(
         let text = if expired {
             "À confirmer auprès du compte".into()
         } else if let (Some(used), Some(limit)) = (q.used, q.limit) {
-            if q.unit == "tokens" {
+            if q.unit == "tokens" || q.unit == "images" {
                 format!("{} / {} {}", compact(used), compact(limit), q.unit)
             } else {
                 format!("{used:.2} / {limit:.2} {}", q.unit)

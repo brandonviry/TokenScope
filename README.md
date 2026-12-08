@@ -4,6 +4,10 @@ Application Windows native en **Rust**, avec interface egui/OpenGL. Aucun Node.j
 
 ## Aperçu de l’interface
 
+**NanoGPT et Mistral Vibe · version 1.3.0** — quotas d’abonnement NanoGPT séparés de la consommation de la clé ; sessions, tokens et requêtes Mistral Vibe lus automatiquement. Capture réalisée avec un profil de test.
+
+![NanoGPT et Mistral Vibe dans TokenScope 1.3.0](docs/images/nanogpt-vibe.png)
+
 **Antigravity · version 1.2.0** — fenêtres Gemini, Claude / GPT et Gemini 4 Argon lorsqu’elles sont disponibles.
 
 ![Quotas Antigravity dans TokenScope 1.2.0](docs/images/antigravity.png)
@@ -35,14 +39,14 @@ Les jauges affichent la consommation du quota, le pourcentage restant, le délai
 
 ## Mettre à jour ou revenir à une version précédente
 
-Avant la mise à jour, fermez TokenScope et copiez le dossier indiqué dans **Réglages → Données de l’application** dans un emplacement sûr. Sous Windows, il se trouve généralement dans `%LOCALAPPDATA%\TokenScope\TokenScope\data`. Extrayez ensuite la nouvelle archive dans un dossier séparé et lancez son exécutable. Les données existantes sont conservées ; Qoder est ajouté une fois lors de la migration. La configuration précédente est copiée dans `config.backup.json`, mais ce fichier est remplacé lors des enregistrements suivants : gardez votre propre copie avant la mise à jour.
+Avant la mise à jour, fermez TokenScope et copiez le dossier indiqué dans **Réglages → Données de l’application** dans un emplacement sûr. Sous Windows, il se trouve généralement dans `%LOCALAPPDATA%\TokenScope\TokenScope\data`. Extrayez ensuite la nouvelle archive dans un dossier séparé et lancez son exécutable. Les données existantes sont conservées ; Qoder, puis NanoGPT et Mistral Vibe, sont ajoutés une fois lors de la migration, sans modifier vos fournisseurs, budgets ni réglages. Avant toute migration, la configuration d’origine est copiée dans `config.v<ancienne version>.backup.json` (par exemple `config.v3.backup.json`), fichier qui n’est jamais remplacé ensuite. `config.backup.json` conserve en plus l’avant-dernier enregistrement, mais il est remplacé à chaque sauvegarde : gardez votre propre copie avant la mise à jour.
 
-Les [versions précédentes](https://github.com/brandonviry/TokenScope/releases) restent téléchargeables. Pour revenir à la 1.1.0, fermez l’application, sauvegardez l’état actuel puis restaurez la copie des données faite avant la mise à jour et lancez l’ancien exécutable. La 1.1.0 ne sait pas lire le nouveau fournisseur Qoder ; utiliser l’ancienne configuration évite donc une incompatibilité. Les changements de données effectués depuis la mise à jour ne seront pas présents dans cette copie.
+Les [versions précédentes](https://github.com/brandonviry/TokenScope/releases) restent téléchargeables. Pour revenir à une version antérieure, fermez l’application, sauvegardez l’état actuel puis restaurez la copie des données faite avant la mise à jour et lancez l’ancien exécutable. La 1.2.0 ne reconnaît pas NanoGPT ni Mistral Vibe, et la 1.1.0 ne reconnaît pas non plus Qoder : utilisez la configuration d’origine, par exemple `config.v3.backup.json` pour la 1.2.0, afin d’éviter une incompatibilité. Les changements de données effectués depuis la mise à jour ne seront pas présents dans cette copie.
 
 ## Tableau de bord et historique
 
 - Filtres : aujourd’hui, semaine civile, mois civil et tout l’historique enregistré.
-- Graphiques : 7 derniers jours, 12 semaines ou 12 mois ; tokens connus, requêtes ou valeur d’usage en USD.
+- Graphiques : 24 dernières heures (par heure), 7 derniers jours, 12 semaines ou 12 mois ; tokens connus, requêtes ou valeur d’usage en USD.
 - Historique par fournisseur et modèle, avec entrées, sorties, cache, requêtes et coût lorsqu’il est communiqué.
 - Export CSV de l’historique filtré, import CSV/JSONL et saisie manuelle.
 - Fournisseurs supplémentaires et budgets personnels en tokens, USD ou crédits, par jour, semaine, mois ou fenêtres fixes de 5 heures.
@@ -58,6 +62,8 @@ Les filtres calendaires utilisent l’heure locale de Windows. Les historiques d
 | Claude / Claude Code | Journaux de Claude Code dans `CLAUDE_CONFIG_DIR/projects`, sinon `~/.claude/projects` | Quota d’abonnement partagé, lu avec la session Claude Code |
 | Google Antigravity / Gemini | Imports/saisies si un historique de tokens est disponible ; aucun compteur n’est déduit d’une fraction de quota | Quotas partagés Gemini, Claude/GPT et Gemini 4 Argon selon les fenêtres renvoyées, avec repli par modèle |
 | Qoder CLI | Crédits du forfait et crédits supplémentaires ; historique de tokens non fourni | Quotas disponibles via la session locale de Qoder CLI |
+| NanoGPT | API officielle `/api/v1/usage` : dépenses, requêtes et tokens de la clé sur les 30 derniers jours UTC, par jour et modèle, puis conservation locale | API officielle `/api/subscription/v1/usage` : tokens d’entrée par jour et par semaine, images par jour, avec leurs échéances |
+| Mistral Vibe | Sessions déjà enregistrées par Vibe (`~/.vibe/logs/session`), détectées automatiquement ; import facultatif d’un `export.json` | Quota mensuel non stocké localement : à consulter dans Mistral (Code → CLI → View organization usage) |
 | Ollama Cloud | API officielle `/api/usage`, historique de 30 jours puis conservation locale des buckets collectés | API officielle `/api/balance` : anciennes fenêtres session/semaine ou allocation mensuelle et crédits achetés |
 | Anthropic API | API Analytics de l’organisation, historique de 90 jours | Budgets personnels configurables ; nécessite une clé Admin/Analytics |
 | Autres fournisseurs | Journaux au format JSONL commun ou import CSV | Budgets personnels et relevés manuels |
@@ -93,6 +99,24 @@ Pour utiliser une autre clé : ouvrir **Connexions → Ollama Cloud**, saisir la
 
 L’application effectue uniquement des lectures de consommation et de solde. Elle ne lance aucune génération et ne rachète aucun crédit. Si une session Codex/Claude expire, reconnectez-vous dans son client officiel ; TokenScope relira les identifiants au prochain rafraîchissement.
 
+## Connexion NanoGPT
+
+La clé est recherchée dans cet ordre : variable `NANOGPT_API_KEY` (processus ou variables Windows), clé saisie dans **Connexions → NanoGPT** et enregistrée dans le coffre d’identifiants Windows, puis clé `nano-gpt` existante dans `auth.json` d’OpenCode. Elle n’est jamais écrite dans `config.json`, les exports ou les diagnostics.
+
+Seuls deux points de lecture sont appelés, sans lancer de modèle : `GET https://api.nano-gpt.com/api/v1/usage` (sans dates : 30 derniers jours UTC, ventilés par jour et modèle, pour la clé utilisée uniquement) et `GET https://api.nano-gpt.com/api/subscription/v1/usage` (quotas de l’abonnement). Sur la carte, les **quotas d’abonnement** et la **consommation de la clé API** sont présentés séparément. Le coût affiché est le montant net communiqué par NanoGPT, remboursements déduits. Un compteur dégradé ou absent reste inconnu, jamais remis à zéro. Les jours plus anciens déjà collectés restent dans l’historique local.
+
+## Mistral Vibe
+
+Aucune configuration n’est nécessaire : comme pour Codex et Claude Code, TokenScope lit ce que Vibe enregistre déjà, dans `$VIBE_HOME/logs/session` (par défaut `%USERPROFILE%\.vibe\logs\session`). Pour chaque session, il reprend le compteur de tokens tenu par Vibe lui-même (`unified/<session>/listing-summary.json`, ou `stats` dans les anciens `session_*/meta.json`). Les sous-agents sont des sessions séparées et sont donc comptés. Les conversations et les journaux ne sont pas ouverts : ils sont compactés par Vibe et ne contiennent plus tous les appels. Rien n’est modifié et `vibe` n’est jamais lancé.
+
+La carte Mistral Vibe affiche le nombre de sessions, les tokens (dont le cache) et les **requêtes**, avec les requêtes des 7 derniers jours. Une requête correspond à un message que vous avez envoyé à Vibe, compté à son heure exacte ; les consignes transmises aux sous-agents ne sont pas comptées. Le graphique principal permet de les suivre par heure, jour, semaine ou mois.
+
+La hausse des tokens d’une session est datée du jour où TokenScope l’observe ; une session découverte pour la première fois est entièrement datée de sa dernière activité. Le coût n’est enregistré que dans l’ancien format de session ; sinon il reste inconnu (« — »), jamais zéro. Un coût de 0 sans tarif configuré dans Vibe est aussi considéré comme inconnu.
+
+Facultatif : **Connexions → Mistral Vibe → Importer un export.json** ajoute une exécution `vibe --output-dir` (tokens `usage`, coût indicatif `cost_usd`, appels `steps`). Si sa session est déjà lue dans le dossier des sessions, elle n’est pas comptée deux fois.
+
+Le pourcentage du quota mensuel n’est pas stocké localement par Vibe. Il se consulte dans Mistral (**Code → CLI → View organization usage**) ou dans le pied de page de `vibe`. Ne le confondez pas avec le compteur de contexte de la conversation.
+
 ## Ajouter un fournisseur ou un budget
 
 Dans **Connexions**, cliquer sur **Ajouter**, choisir le type de source puis son chemin ou sa connexion. Un dossier de journaux est parcouru récursivement ; plusieurs chemins peuvent être indiqués, un par ligne.
@@ -124,11 +148,11 @@ Le relais transmet les réponses en streaming et enregistre seulement les métri
 
 Le chemin exact est affiché dans **Réglages → Données de l’application**. Sous Windows, il se trouve généralement dans `%LOCALAPPDATA%\TokenScope\TokenScope\data`.
 
-- `config.json` : sources, budgets et préférences ; `config.backup.json` conserve la configuration précédente.
+- `config.json` : sources, budgets et préférences ; `config.backup.json` conserve la configuration précédente et `config.v<N>.backup.json` la configuration d’origine avant chaque migration.
 - `events.jsonl` : imports et saisies manuelles.
 - `ollama.jsonl` : métriques du collecteur local optionnel.
 - `quotas.json` : dernières limites connues, sans identifiants secrets.
-- `remote-events.json` : historique numérique des APIs distantes collecté au fil du temps.
+- `remote-events.json` : historique numérique des APIs distantes et des sessions Mistral Vibe, collecté au fil du temps.
 - `diagnostic.json` : rapport produit par l’option `--check`.
 
 Les journaux sont relus de manière incrémentale. Le scan local se fait toutes les 60 secondes par défaut, les quotas distants toutes les 3 minutes. Une actualisation manuelle peut relancer une lecture distante après 20 secondes. Les compteurs temporels se redessinent chaque seconde ; l’application n’exécute pas de boucle de rendu permanente.
@@ -168,6 +192,8 @@ Le mode capture utilise le moteur de rendu natif, attend la fin de la première 
 - [Anthropic : Usage and Cost Analytics API](https://platform.claude.com/docs/en/manage-claude/usage-cost-analytics-api)
 - [Google Antigravity : forfaits et fenêtres de quota](https://antigravity.google/docs/plans)
 - [Google Antigravity : affichage des quotas du client](https://antigravity.google/docs/cli/commands/usage)
+- [NanoGPT : consommation de l’API](https://docs.nano-gpt.com/api-reference/endpoint/usage) · [quotas d’abonnement](https://docs.nano-gpt.com/api-reference/endpoint/subscription-usage)
+- [Mistral Vibe : CLI](https://docs.mistral.ai/fr/vibe/code/cli/work-with-cli) · [export programmatique](https://github.com/mistralai/mistral-vibe/blob/main/docs/programmatic-mode.md) · [quota mensuel](https://help.mistral.ai/en/articles/698531-why-am-i-hitting-api-rate-limits-and-how-do-i-increase-them)
 
 
 ## Organisation du dépôt
