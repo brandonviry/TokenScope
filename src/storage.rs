@@ -63,6 +63,14 @@ impl Store {
                         add_missing(&mut config, ProviderKind::NanoGpt, None);
                         add_missing(&mut config, ProviderKind::MistralVibe, None);
                     }
+                    if previous < 5 {
+                        // Earlier versions stored the Anthropic variable for Vibe: it must
+                        // never be sent to Mistral. Budgets stay off until a key is saved.
+                        for p in config.providers.iter_mut().filter(|p| p.kind == ProviderKind::MistralVibe) {
+                            p.key_env = ProviderKind::MistralVibe.default_key_env().into();
+                            p.online = false;
+                        }
+                    }
                     config.schema_version = CURRENT_SCHEMA;
                     if let Err(error) = self.save_config(&config) {
                         return (config, Some(format!("Mise à jour des fournisseurs en mémoire. Échec de l’enregistrement : {error}")));
@@ -381,6 +389,28 @@ mod tests {
         store.save_config(&edited).unwrap();
         assert!(store.load_config().0.providers.iter().all(|p| p.kind != ProviderKind::NanoGpt));
         assert_eq!(fs::read(root.join("config.v3.backup.json")).unwrap(), original);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn version_4_migration_never_keeps_the_anthropic_variable_for_mistral() {
+        let root = std::env::temp_dir().join(format!("tokenscope-v5-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(Some(root.clone()));
+        fs::create_dir_all(&root).unwrap();
+        let mut config = Config { schema_version: 4, ..Config::default() };
+        for p in config.providers.iter_mut().filter(|p| p.kind == ProviderKind::MistralVibe) {
+            p.key_env = "ANTHROPIC_ADMIN_KEY".into();
+            p.online = true;
+        }
+        fs::write(store.config_path(), serde_json::to_vec(&config).unwrap()).unwrap();
+        let (loaded, warning) = store.load_config();
+        assert!(warning.is_none());
+        assert_eq!(loaded.schema_version, CURRENT_SCHEMA);
+        assert!(root.join("config.v4.backup.json").exists());
+        let vibe = loaded.providers.iter().find(|p| p.kind == ProviderKind::MistralVibe).unwrap();
+        assert_eq!(vibe.key_env, "MISTRAL_API_KEY");
+        assert!(!vibe.online, "aucune lecture réseau sans action de l’utilisateur");
+        let anthropic = loaded.providers.iter().find(|p| p.kind == ProviderKind::Codex).unwrap();
+        assert!(anthropic.online, "les autres fournisseurs ne changent pas");
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

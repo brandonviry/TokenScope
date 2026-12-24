@@ -4,6 +4,8 @@ Application Windows native en **Rust**, avec interface egui/OpenGL. Aucun Node.j
 
 ## Aperçu de l’interface
 
+**Budgets Mistral · version 1.4.0** — la carte Mistral Vibe affiche, en option, les budgets Vibe et API de l’organisation (fenêtres mois, semaine et 5 h), lus avec une clé API Mistral, à côté des sessions déjà lues localement. Voir [Budgets Vibe et API](#budgets-vibe-et-api-facultatif).
+
 **NanoGPT et Mistral Vibe · version 1.3.0** — quotas d’abonnement NanoGPT séparés de la consommation de la clé ; sessions, tokens et requêtes Mistral Vibe lus automatiquement. Capture réalisée avec un profil de test.
 
 ![NanoGPT et Mistral Vibe dans TokenScope 1.3.0](docs/images/nanogpt-vibe.png)
@@ -41,7 +43,7 @@ Les jauges affichent la consommation du quota, le pourcentage restant, le délai
 
 Avant la mise à jour, fermez TokenScope et copiez le dossier indiqué dans **Réglages → Données de l’application** dans un emplacement sûr. Sous Windows, il se trouve généralement dans `%LOCALAPPDATA%\TokenScope\TokenScope\data`. Extrayez ensuite la nouvelle archive dans un dossier séparé et lancez son exécutable. Les données existantes sont conservées ; Qoder, puis NanoGPT et Mistral Vibe, sont ajoutés une fois lors de la migration, sans modifier vos fournisseurs, budgets ni réglages. Avant toute migration, la configuration d’origine est copiée dans `config.v<ancienne version>.backup.json` (par exemple `config.v3.backup.json`), fichier qui n’est jamais remplacé ensuite. `config.backup.json` conserve en plus l’avant-dernier enregistrement, mais il est remplacé à chaque sauvegarde : gardez votre propre copie avant la mise à jour.
 
-Les [versions précédentes](https://github.com/brandonviry/TokenScope/releases) restent téléchargeables. Pour revenir à une version antérieure, fermez l’application, sauvegardez l’état actuel puis restaurez la copie des données faite avant la mise à jour et lancez l’ancien exécutable. La 1.2.0 ne reconnaît pas NanoGPT ni Mistral Vibe, et la 1.1.0 ne reconnaît pas non plus Qoder : utilisez la configuration d’origine, par exemple `config.v3.backup.json` pour la 1.2.0, afin d’éviter une incompatibilité. Les changements de données effectués depuis la mise à jour ne seront pas présents dans cette copie.
+Les [versions précédentes](https://github.com/brandonviry/TokenScope/releases) restent téléchargeables. Pour revenir à une version antérieure, fermez l’application, sauvegardez l’état actuel puis restaurez la copie des données faite avant la mise à jour et lancez l’ancien exécutable. Pour la 1.3.0, utilisez `config.v4.backup.json` : elle ne lit pas les budgets Mistral et ne connaît pas la variable `MISTRAL_API_KEY`. La 1.2.0 ne reconnaît pas NanoGPT ni Mistral Vibe, et la 1.1.0 ne reconnaît pas non plus Qoder : utilisez la configuration d’origine, par exemple `config.v3.backup.json` pour la 1.2.0, afin d’éviter une incompatibilité. Les changements de données effectués depuis la mise à jour ne seront pas présents dans cette copie.
 
 ## Tableau de bord et historique
 
@@ -63,7 +65,7 @@ Les filtres calendaires utilisent l’heure locale de Windows. Les historiques d
 | Google Antigravity / Gemini | Imports/saisies si un historique de tokens est disponible ; aucun compteur n’est déduit d’une fraction de quota | Quotas partagés Gemini, Claude/GPT et Gemini 4 Argon selon les fenêtres renvoyées, avec repli par modèle |
 | Qoder CLI | Crédits du forfait et crédits supplémentaires ; historique de tokens non fourni | Quotas disponibles via la session locale de Qoder CLI |
 | NanoGPT | API officielle `/api/v1/usage` : dépenses, requêtes et tokens de la clé sur les 30 derniers jours UTC, par jour et modèle, puis conservation locale | API officielle `/api/subscription/v1/usage` : tokens d’entrée par jour et par semaine, images par jour, avec leurs échéances |
-| Mistral Vibe | Sessions déjà enregistrées par Vibe (`~/.vibe/logs/session`), détectées automatiquement ; import facultatif d’un `export.json` | Quota mensuel non stocké localement : à consulter dans Mistral (Code → CLI → View organization usage) |
+| Mistral Vibe | Sessions déjà enregistrées par Vibe (`~/.vibe/logs/session`), détectées automatiquement ; import facultatif d’un `export.json` | API officielle `GET /v1/billing/budget` (clé de l’organisation, facultative) : budgets Vibe et API séparés, fenêtres mois, semaine et 5 h selon le plan |
 | Ollama Cloud | API officielle `/api/usage`, historique de 30 jours puis conservation locale des buckets collectés | API officielle `/api/balance` : anciennes fenêtres session/semaine ou allocation mensuelle et crédits achetés |
 | Anthropic API | API Analytics de l’organisation, historique de 90 jours | Budgets personnels configurables ; nécessite une clé Admin/Analytics |
 | Autres fournisseurs | Journaux au format JSONL commun ou import CSV | Budgets personnels et relevés manuels |
@@ -115,7 +117,17 @@ La hausse des tokens d’une session est datée du jour où TokenScope l’obser
 
 Facultatif : **Connexions → Mistral Vibe → Importer un export.json** ajoute une exécution `vibe --output-dir` (tokens `usage`, coût indicatif `cost_usd`, appels `steps`). Si sa session est déjà lue dans le dossier des sessions, elle n’est pas comptée deux fois.
 
-Le pourcentage du quota mensuel n’est pas stocké localement par Vibe. Il se consulte dans Mistral (**Code → CLI → View organization usage**) ou dans le pied de page de `vibe`. Ne le confondez pas avec le compteur de contexte de la conversation.
+### Budgets Vibe et API (facultatif)
+
+Vibe ne stocke pas son quota localement. Pour l’afficher, ouvrez **Connexions → Mistral Vibe**, saisissez une clé API Mistral **de l’organisation qui porte l’abonnement Vibe** (droit `see_org_inference_usage`) et cliquez sur **Enregistrer et connecter**. Sans ce droit, l’API renvoie les budgets du siège de l’utilisateur ; un utilisateur sans siège reçoit un refus (403).
+
+La clé est recherchée dans cet ordre : clé enregistrée dans le coffre d’identifiants Windows, puis variable `MISTRAL_API_KEY`. Une `MISTRAL_API_KEY` posée pour la CLI est souvent une clé d’inférence sans droit de facturation : la clé enregistrée dans TokenScope passe donc en premier. Elle n’est jamais écrite dans `config.json`, les journaux, les exports ou le cache des quotas, et n’est envoyée qu’à `api.mistral.ai` dans l’en-tête `x-api-key`.
+
+Seul `GET https://api.mistral.ai/v1/billing/budget` est appelé, sans lancer de modèle, au plus une fois toutes les 5 minutes (15 minutes au moins après un refus 429). La carte présente séparément le **budget Vibe** et le **budget API**, sans jamais additionner les pourcentages. Chaque fenêtre reçue (`month`, `week`, `5h`, ou un nom inconnu conservé tel quel) devient une jauge, avec sa portée (organisation, siège ou utilisateur) et son échéance. Une échéance absente signifie que la fenêtre démarre à la prochaine requête, pas qu’elle est épuisée. Une fenêtre courte épuisée peut bloquer l’utilisation incluse malgré un solde mensuel positif ; si le paiement à l’usage est actif, 0 % inclus ne signifie pas forcément que Vibe est bloqué. Les crédits prépayés ne font pas partie de ces budgets. En cas d’erreur, le dernier relevé reste affiché et marqué comme périmé : il n’est jamais remplacé par 0 % ou 100 %.
+
+Lors de la première lecture, comparez les pourcentages avec la page Abonnement de la même organisation : https://admin.mistral.ai/subscription. Ne les confondez pas avec le compteur de contexte de la conversation.
+
+Mise à jour depuis la 1.3.0 : la migration (copie `config.v4.backup.json`) attribue à Mistral Vibe la variable `MISTRAL_API_KEY` à la place de la variable Anthropic enregistrée par défaut, et laisse la lecture des budgets désactivée jusqu’à ce que vous enregistriez une clé.
 
 ## Ajouter un fournisseur ou un budget
 

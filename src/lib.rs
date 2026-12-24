@@ -1,6 +1,7 @@
 pub mod antigravity;
 pub mod collectors;
 pub mod keys;
+pub mod mistral;
 pub mod model;
 pub mod nanogpt;
 pub mod proxy;

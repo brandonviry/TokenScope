@@ -59,6 +59,8 @@ pub struct Collector {
     client: Option<Client>,
     api_events: HashMap<String, Vec<UsageEvent>>,
     vibe_updates: HashMap<String, DateTime<Utc>>,
+    /// No request to this group before this instant (after a 429).
+    network_hold: HashMap<String, Instant>,
 }
 
 impl Collector {
@@ -85,6 +87,7 @@ impl Collector {
                 .ok(),
             api_events,
             vibe_updates: HashMap::new(),
+            network_hold: HashMap::new(),
         }
     }
     pub fn refresh(&mut self, config: &Config, force: bool) -> Snapshot {
@@ -207,7 +210,16 @@ impl Collector {
                     provider.id.clone()
                 };
                 let elapsed = self.last_network.get(&group).map(|t| t.elapsed().as_secs());
-                let due = elapsed.is_none_or(|s| s >= if force { 20 } else { 180 });
+                // Mistral budgets: one read per account every 5 minutes at most.
+                let interval = if provider.kind == ProviderKind::MistralVibe {
+                    crate::mistral::MIN_INTERVAL_SECONDS
+                } else if force {
+                    20
+                } else {
+                    180
+                };
+                let held = self.network_hold.get(&group).is_some_and(|t| Instant::now() < *t);
+                let due = !held && elapsed.is_none_or(|s| s >= interval);
                 if due && fetched_groups.insert(group.clone()) {
                     self.last_network.insert(group.clone(), Instant::now());
                     let response = match provider.kind {
@@ -218,6 +230,7 @@ impl Collector {
                         ProviderKind::AnthropicApi => self.fetch_anthropic(provider),
                         ProviderKind::OllamaCloud => self.fetch_ollama_cloud(provider),
                         ProviderKind::NanoGpt => self.fetch_nanogpt(provider),
+                        ProviderKind::MistralVibe => self.fetch_mistral(provider),
                         ProviderKind::Qoder => crate::qoder::fetch(provider),
                         ProviderKind::Antigravity => self
                             .client
@@ -266,7 +279,13 @@ impl Collector {
                 local.source = "Dernier relevé des journaux".into();
             }
             if provider.kind == ProviderKind::MistralVibe {
-                local = self.read_vibe(provider, &vibe_paths, &mut snapshot.warnings, &mut vibe_sessions);
+                // Sessions on disk always; budgets only when read online for this account.
+                let sessions = self.read_vibe(provider, &vibe_paths, &mut snapshot.warnings, &mut vibe_sessions);
+                let budget = provider
+                    .online
+                    .then(|| self.live.get(&provider.id).cloned())
+                    .flatten();
+                local = crate::mistral::merge(budget, sessions);
             }
             if let Some(events) = self.api_events.get(&provider.id) {
                 for e in events {
@@ -562,6 +581,43 @@ impl Collector {
         }
         Ok(report)
     }
+    fn fetch_mistral(&mut self, p: &ProviderConfig) -> Result<ProviderSnapshot, String> {
+        // Never send another provider's variable to Mistral.
+        if p.key_env.trim().to_ascii_uppercase().starts_with("ANTHROPIC") {
+            return Err("Variable de clé incorrecte pour Mistral : indiquez MISTRAL_API_KEY dans Connexions.".into());
+        }
+        let key = crate::keys::read(p)?;
+        let mut header = reqwest::header::HeaderValue::from_str(&key)
+            .map_err(|_| "Clé Mistral invalide : caractères non autorisés.".to_string())?;
+        header.set_sensitive(true);
+        let response = self
+            .get(crate::mistral::BUDGET_URL)?
+            .header("x-api-key", header)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .map_err(|_| "Connexion impossible ou délai dépassé. Dernier relevé conservé.".to_string())?;
+        let code = response.status().as_u16();
+        if code == 429 {
+            let wait = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+                .clamp(crate::mistral::BACKOFF_SECONDS, 6 * 3600);
+            self.network_hold.insert(
+                p.id.clone(),
+                Instant::now() + std::time::Duration::from_secs(wait),
+            );
+        }
+        if !response.status().is_success() {
+            return Err(crate::mistral::http_error(code));
+        }
+        let value: Value = response
+            .json()
+            .map_err(|_| "Réponse de budget Mistral non reconnue.".to_string())?;
+        crate::mistral::budget(&value, &p.id, Utc::now())
+    }
     fn read_vibe(
         &mut self,
         p: &ProviderConfig,
@@ -608,7 +664,6 @@ impl Collector {
                     roots.first().map(|r| r.display().to_string()).unwrap_or_else(|| "~/.vibe/logs/session".into())
                 )
             },
-            usage_note: Some("Compteurs de session de Vibe · quota mensuel non lu".into()),
             ..Default::default()
         }
     }

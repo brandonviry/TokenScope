@@ -43,7 +43,7 @@ impl ProviderKind {
             Self::Jsonl => "Fournisseur personnalisé (JSONL)",
             Self::AnthropicApi => "Anthropic API (organisation)",
             Self::NanoGpt => "NanoGPT (clé API)",
-            Self::MistralVibe => "Mistral Vibe (exports de la CLI)",
+            Self::MistralVibe => "Mistral Vibe (sessions et budgets)",
         }
     }
     /// Environment variable read first for providers authenticated by an API key.
@@ -51,6 +51,7 @@ impl ProviderKind {
         match self {
             Self::OllamaCloud => "OLLAMA_API_KEY",
             Self::NanoGpt => "NANOGPT_API_KEY",
+            Self::MistralVibe => "MISTRAL_API_KEY",
             _ => "ANTHROPIC_ADMIN_KEY",
         }
     }
@@ -104,7 +105,8 @@ fn legacy_schema_version() -> u32 {
     1
 }
 /// Version 4 adds NanoGPT and Mistral Vibe to existing configurations.
-pub const CURRENT_SCHEMA: u32 = 4;
+/// Version 5 gives Mistral Vibe its own key variable before any network read.
+pub const CURRENT_SCHEMA: u32 = 5;
 
 impl Default for Config {
     fn default() -> Self {

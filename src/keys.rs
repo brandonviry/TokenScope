@@ -40,9 +40,19 @@ pub fn stored(id: &str) -> Option<String> {
         .ok()
         .filter(|key| !key.trim().is_empty())
 }
+/// Where the key of a provider comes from, in reading order.
+pub fn vault_first(provider: &ProviderConfig) -> bool {
+    // A shell MISTRAL_API_KEY is often a Vibe inference key without billing
+    // rights: the organization key saved in TokenScope wins.
+    provider.kind == ProviderKind::MistralVibe
+}
 pub fn read(provider: &ProviderConfig) -> Result<String, String> {
-    environment(&provider.key_env)
-        .or_else(|| stored(&provider.id))
+    let found = if vault_first(provider) {
+        stored(&provider.id).or_else(|| environment(&provider.key_env))
+    } else {
+        environment(&provider.key_env).or_else(|| stored(&provider.id))
+    };
+    found
         .or_else(|| existing(provider.kind).map(|(key, _)| key))
         .ok_or_else(|| {
             format!(
